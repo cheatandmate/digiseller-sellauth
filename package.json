@@ -1,0 +1,33 @@
+{
+  "name": "sellauth-digiseller-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node test/digiseller.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DIGISELLER_SELLER_ID": {
+        "description": "Your numeric Digiseller seller ID (my.digiseller.com > Личные данные)."
+      },
+      "DIGISELLER_API_KEY": {
+        "description": "Digiseller API key (my.digiseller.com > API > API keys). Used for token auth: sign = SHA256(key+timestamp)."
+      },
+      "DIGISELLER_CATEGORY_ID": {
+        "description": "Numeric ID of YOUR OWN Digiseller store category for the per-order payment products (my.digiseller.com > Магазин > Категории)."
+      },
+      "SELLAUTH_API_KEY": {
+        "description": "SellAuth API key (Account > Developers), scoped to the shop. Enough permissions: read invoices + process them."
+      },
+      "SELLAUTH_SHOP_ID": {
+        "description": "Numeric SellAuth shop ID."
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+name = "sellauth-digiseller"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+# Created automatically by the Deploy to Cloudflare button.
+[[kv_namespaces]]
+binding = "STATE"
+
+# Safety net: re-checks payments whose notification never arrived.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+SELLAUTH_BASE_URL = "https://api.sellauth.com/v1"
+SELLAUTH_SHOP_URL = "https://YOURSHOP.mysellauth.com"   # buyers are sent back to <this>/checkout/<ref>
+DIGISELLER_MARKUP_PCT = "0"    # optional safety margin on the product price, e.g. "2" adds 2%
