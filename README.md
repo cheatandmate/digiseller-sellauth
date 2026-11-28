@@ -48,19 +48,34 @@ Plain variables in `wrangler.toml`: `SELLAUTH_SHOP_URL` (your storefront),
 
 ### Setup
 
-1. Deploy the Worker (button or `npx wrangler deploy`), add the five secrets.
-2. In Digiseller → **Настройки → Уведомления (notify_settings.asp)**: set the sale
-   notification URL to `https://<worker>.workers.dev/digiseller/notify`. The exact
-   placeholder set does not matter — the Worker looks the sale up itself.
-   (Optional but recommended: the cron delivers anyway within ~5 minutes.)
-3. In SellAuth → Payment Methods → **Redirect to URL**:
-   ```
-   https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
-   ```
-4. Test checklist: cheap order → the checkout form appears → pay on plati.market →
-   SellAuth invoice completed, goods delivered **once**;
-   `curl.exe -i -X POST https://<worker>/lava/noop` returns 404;
-   check logs with `npx wrangler tail --format pretty` (all decisions are logged).
+#### Step 1. Deploy
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cheatandmate/digiseller-sellauth)
+
+Click the button — Cloudflare copies the repository and shows a form for the secrets.
+If the form does not ask for them: Worker → Settings → Variables and Secrets → Add →
+type **Secret** (the five keys from the table below). Then open `https://<worker>.workers.dev/` —
+it lists anything still missing.
+
+#### Step 2. Digiseller notifications
+
+In Digiseller → **Настройки → Уведомления (notify_settings.asp)**: set the sale
+notification URL to `https://<worker>.workers.dev/digiseller/notify`. The exact
+placeholder set does not matter — the Worker looks the sale up itself.
+(Optional but recommended: the cron delivers anyway within ~5 minutes.)
+
+#### Step 3. Payment method in SellAuth
+
+SellAuth → Payment Methods → **Redirect to URL**:
+```
+https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+```
+
+#### Step 4. Test checklist
+
+Cheap order → the checkout form appears → pay on plati.market → SellAuth invoice
+completed, goods delivered **once**. Check logs with
+`npx wrangler tail --format pretty` (all decisions are logged).
 
 ### Notes and limitations
 
@@ -124,19 +139,34 @@ Plain variables in `wrangler.toml`: `SELLAUTH_SHOP_URL` (your storefront),
 
 ## Настройка
 
-1. Задеплой воркер (кнопка или `npx wrangler deploy`), добавь пять секретов.
-2. В Digiseller → **Настройки → Уведомления (notify_settings.asp)**: укажи URL
-   уведомления о продаже `https://<worker>.workers.dev/digiseller/notify`. Точный
-   набор плейсхолдеров не важен — воркер сам перепроверяет продажу.
-   (Опционально: крон доставит и без уведомления, в течение ~5 минут.)
-3. В SellAuth → Payment Methods → **Redirect to URL**:
-   ```
-   https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
-   ```
-4. Чеклист теста: дешёвый заказ → появляется форма оплаты → платишь на plati.market →
-   инвойс в SellAuth становится completed, товар выдан **один раз**;
-   `npx wrangler tail --format pretty` показывает все решения (конвертаций нет —
-   валюты совпадают, логируется создание товара, проверка продажи, выдача).
+### Шаг 1. Деплой
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cheatandmate/digiseller-sellauth)
+
+Нажми кнопку — Cloudflare скопирует репозиторий и покажет форму для секретов.
+Если форма не спросила ключи: Worker → Settings → Variables and Secrets → Add →
+тип **Secret** (пять ключей из таблицы выше). Потом открой `https://<worker>.workers.dev/` —
+страница перечислит, чего ещё не хватает.
+
+### Шаг 2. Уведомления в Digiseller
+
+Digiseller → **Настройки → Уведомления (notify_settings.asp)**: укажи URL
+уведомления о продаже `https://<worker>.workers.dev/digiseller/notify`. Точный
+набор плейсхолдеров не важен — воркер сам перепроверяет продажу.
+(Опционально: крон доставит и без уведомления, в течение ~5 минут.)
+### Шаг 3. Кнопка в SellAuth
+
+SellAuth → Payment Methods → **Redirect to URL**:
+```
+https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+```
+
+### Шаг 4. Проверка
+
+Дешёвый заказ → появляется форма оплаты → платишь на plati.market → инвойс в
+SellAuth становится completed, товар выдан **один раз**. Логи:
+`npx wrangler tail --format pretty` — там видны создание товара, проверка продажи
+и выдача.
 
 ## Замечания и ограничения
 
