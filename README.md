@@ -38,7 +38,7 @@ payment methods, and the goods are delivered by SellAuth. No third-party gateway
 | Secret | Where to get it |
 |---|---|
 | `DIGISELLER_SELLER_ID` | Your numeric Digiseller seller ID |
-| `DIGISELLER_API_KEY` | my.digiseller.com → **API → API keys** (key for the token auth) |
+| `DIGISELLER_API_KEY` | my.digiseller.com → **API → API keys** (key for the token auth; enable the '[Operations]: Invoice details' permission — it is required by the unique-code check) |
 | `DIGISELLER_CATEGORY_ID` | Numeric ID of **your own store category** for the per-order products (Магазин → Категории — create a separate category, e.g. "Оплата заказов") |
 | `SELLAUTH_API_KEY` | SellAuth → Account → Developers, scoped to the shop; enough permissions: read invoices + process them |
 | `SELLAUTH_SHOP_ID` | Numeric SellAuth shop ID |
@@ -129,7 +129,7 @@ completed, goods delivered **once**. Check logs with
 | Секрет | Где взять |
 |---|---|
 | `DIGISELLER_SELLER_ID` | Твой числовой seller_id Digiseller |
-| `DIGISELLER_API_KEY` | my.digiseller.com → **API → API keys** (ключ для авторизации токеном) |
+| `DIGISELLER_API_KEY` | my.digiseller.com → **API → API keys** (ключ для авторизации токеном; включи право '[Operations]: Invoice details' — оно нужно для проверки уникального кода) |
 | `DIGISELLER_CATEGORY_ID` | Числовой ID **своей категории магазина** для товаров-заглушек (Магазин → Категории — создай отдельную, например «Оплата заказов») |
 | `SELLAUTH_API_KEY` | SellAuth → Account → Developers, привязать к магазину; достаточно прав: чтение инвойсов + процессинг |
 | `SELLAUTH_SHOP_ID` | Числовой ID магазина SellAuth |

@@ -43,9 +43,9 @@ const INVOICE = {
 // ---------------------------------------------------------------------
 
 // Shown on GET / so you can confirm which code is actually deployed.
-const BUILD = "2026-11-28.1";
+const BUILD = "2026-11-28.6";
 
-const DEFAULT_DIGISELLER_API = "https://api.digiseller.ru";
+const DEFAULT_DIGISELLER_API = "https://api.digiseller.com"; // "main address" per docs; api.digiseller.ru also works
 const DEFAULT_PAY_PAGE = "https://oplata.info/asp2/pay.asp";
 const DEFAULT_SELLAUTH_BASE = "https://api.sellauth.com/v1";
 const trimSlash = (u) => u.replace(/\/+$/, "");
@@ -164,19 +164,58 @@ async function createOrderProduct(env, token, invoiceId, amount, currency, email
     enabled: true,
   };
   const j = await digiseller(env, "POST", "/api/product/create/arbitrary", token, body);
-  const productId = j?.id ?? j?.product_id ?? j?.Id;
+  // Real response shape: {"retval":0,"errors":null,"content":{"product_id":6461345}}
+  const productId = j?.content?.product_id ?? j?.id ?? j?.product_id ?? j?.Id;
   if (!productId) {
     console.log("Unexpected Digiseller create response", JSON.stringify(j).slice(0, 400));
     throw new Error("Digiseller product create: no product id");
   }
-  await digiseller(env, "POST", "/api/product/content/add/text", token, {
-    product_id: Number(productId),
-    content: [
-      { locale: "ru-RU", value: `Заказ ${invoiceId} оплачен. Товар выдан в магазине.` + (email ? ` ${email}` : "") },
-      { locale: "en-US", value: `Order ${invoiceId} is paid. Goods are delivered in the shop.` + (email ? ` ${email}` : "") },
-    ],
-  });
+  // Universal goods hold exactly ONE content item. A freshly created product
+  // usually has none (ADD works); if the slot already exists, Digiseller
+  // returns product-6 ("only one content") -- then we take the content_id from
+  // the product data and UPDATE by it (update/text resolves product_id as a
+  // content id, which never matches -- that is why content_id is required).
+  // Content failure is NEVER fatal: it is only the placeholder Digiseller
+  // hands the buyer; the real goods are delivered by SellAuth.
+  const contentText =
+    `Заказ ${invoiceId} оплачен. Товар выдан в магазине после оплаты.` +
+    (email ? ` Копия отправлена на ${email}.` : "") +
+    ` / Order ${invoiceId} is paid. The goods are delivered in the shop.`;
+  try {
+    await digiseller(env, "POST", "/api/product/content/add/text", token, {
+      product_id: Number(productId),
+      content: [{ value: contentText }],
+    });
+  } catch (e) {
+    let contentId = null;
+    try {
+      const data = await digiseller(env, "GET", `/api/products/${Number(productId)}/data`, token);
+      contentId = findContentId(data);
+    } catch { /* product data unavailable */ }
+    if (contentId) {
+      await digiseller(env, "POST", "/api/product/content/update/text", token, {
+        value: contentText,
+        content_id: Number(contentId),
+      });
+    } else {
+      console.log("WARN: placeholder content not set for product", productId, "(buyer receives an empty item; goods are delivered by SellAuth)");
+    }
+  }
   return Number(productId);
+}
+
+// Deep-search a JSON tree for a numeric id under a content-ish key.
+function findContentId(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (Array.isArray(obj)) {
+    for (const v of obj) { const r = findContentId(v); if (r != null) return r; }
+    return null;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (/content.*id|^id_v$|^content_id$|contentid/i.test(k) && /^\d+$/.test(String(v))) return Number(v);
+    if (typeof v === "object") { const r = findContentId(v); if (r != null) return r; }
+  }
+  return null;
 }
 
 // Looks up a completed (non-refund) sale of exactly this product. Normally
@@ -185,6 +224,7 @@ async function findSale(env, token, productId, since) {
   const body = {
     product_ids: [Number(productId)],
     date_start: new Date(since - 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " "),
+    date_finish: new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " "),
     returned: 0,
     rows: 50,
   };
@@ -283,15 +323,41 @@ function checkoutPage(env, productId, currency, email, back) {
 </body></html>`, 200, "text/html; charset=utf-8");
 }
 
-// Delivery: verify a completed sale of this product for at least the expected
-// amount, then mark the SellAuth invoice paid. Idempotent.
+// Delivery: verify the order is really paid, then mark the SellAuth invoice
+// paid. Idempotent.
+// Primary check: GET /api/purchase/info/{id_i} for the Digiseller order number
+// captured from the notification (invoice_state 3 = successful payment).
+// Fallback (cron, before any notification arrived): seller-sells listing by
+// product id. The product is one-off and priced by us at exactly the invoice
+// amount, so ANY completed non-refund sale of it means the order is paid.
+// Digiseller may charge in the buyer's currency (a USD 1.00 product can be paid
+// as ~90 RUB), so mismatch is only when a sale in OUR currency is below the
+// expected amount.
 async function settle(env, invoiceId) {
   const rec = (await env.STATE.get(`inv:${invoiceId}`, "json")) ?? {};
   if (rec.delivered) return { ok: true, reason: "already delivered" };
   if (!rec.product_id) return { ok: false, reason: "no product" };
 
   const token = await digisellerToken(env);
-  const sale = await findSale(env, token, rec.product_id, rec.created ?? Date.now());
+  let sale = null;
+  if (rec.dg_invoice_id) {
+    try {
+      const info = await digiseller(env, "GET", `/api/purchase/info/${encodeURIComponent(rec.dg_invoice_id)}`, token);
+      const c = info?.content ?? {};
+      // invoice_state: 1 awaiting, 2 declined, 3 paid, 4 expired, 5 refund
+      if (Number(c.item_id) === Number(rec.product_id) && Number(c.invoice_state) === 3) {
+        sale = { amount_in: c.amount, amount_currency: c.currency_type, invoice_id: rec.dg_invoice_id };
+        console.log("purchase info", invoiceId, "->", JSON.stringify({ amount: c.amount, currency_type: c.currency_type, state: c.invoice_state }));
+      } else {
+        rec.status = "waiting";
+        await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+        return { ok: true, reason: "waiting for payment" };
+      }
+    } catch (e) {
+      console.log("purchase info failed, falling back to seller-sells:", invoiceId, String(e));
+    }
+  }
+  if (!sale) sale = await findSale(env, token, rec.product_id, rec.created ?? Date.now());
   if (!sale) {
     rec.status = "waiting";
     await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
@@ -299,12 +365,14 @@ async function settle(env, invoiceId) {
   }
   const paid = Number(sale.amount_in);
   const saleCur = String(sale.amount_currency ?? "").toUpperCase();
-  if (!isFinite(paid) || paid + 1e-9 < Number(rec.amount) || saleCur !== String(rec.currency ?? "").toUpperCase()) {
+  const sameCur = saleCur === String(rec.currency ?? "").toUpperCase();
+  if (sameCur && isFinite(paid) && paid + 1e-9 < Number(rec.amount)) {
     console.log("MISMATCH", invoiceId, "expected", rec.amount, rec.currency, "Digiseller", JSON.stringify({ amount_in: sale.amount_in, amount_currency: saleCur, invoice_id: sale.invoice_id }));
     rec.status = "mismatch";
     await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
     return { ok: false, reason: "mismatch" };
   }
+  if (!sameCur) console.log("sale currency differs from invoice currency (Digiseller converted), accepting:", invoiceId, saleCur, paid);
   // SellAuth is the source of truth for "already delivered" (survives KV lag and retries).
   const inv = await getInvoice(env, invoiceId);
   const st = String(INVOICE.status(inv) ?? "").toLowerCase();
@@ -327,11 +395,15 @@ async function settle(env, invoiceId) {
   return { ok: true, reason: "delivered" };
 }
 
-// GET|POST /digiseller/notify -- Digiseller "Уведомления о продаже" URL.
-// The exact placeholder set Digiseller substitutes is configurable in its
-// dashboard, so this endpoint accepts anything, recognises our product by
-// any parameter value (id_d/product_id or a value that maps to an invoice),
-// and re-checks the sale itself. Unknown calls are acknowledged with 200.
+// GET|POST /digiseller/notify -- sale notifications from Digiseller.
+// Two channels feed into it, and both are handled:
+//   1. "Уведомления о продаже" (notify URL) -- any parameters are accepted;
+//      the Worker recognises the order's product by any parameter value.
+//   2. The unique-code redirect ("Проверка уникального кода: автоматическая") --
+//      the buyer is sent here after payment with ?uniquecode=...; the code is
+//      verified against Digiseller's API (GET /api/purchases/unique-code/{code}),
+//      which yields the product id and the paid amount.
+// Unknown calls are acknowledged with 200 (Digiseller retries on non-2xx anyway).
 async function handleNotify(env, request) {
   let params = new URL(request.url).searchParams;
   if (request.method === "POST") {
@@ -341,13 +413,42 @@ async function handleNotify(env, request) {
     } catch { /* not a form */ }
   }
   console.log("notify params:", [...params.entries()].map(([k, v]) => `${k}=${v}`).join(", ").slice(0, 300));
+
+  // Channel 2: unique code -> verify with Digiseller -> product + amount.
+  const code = params.get("uniquecode") ?? params.get("unique_code") ?? params.get("code");
+  if (code && validId(code)) {
+    try {
+      const token = await digisellerToken(env);
+      const info = await digiseller(env, "GET", `/api/purchases/unique-code/${encodeURIComponent(code)}`, token);
+      // Docs (api_general.asp#searchuniquecode): id_goods = paid product id,
+      // inv = paid invoice number, amount = credited amount, type_curr = currency.
+      const productId = info?.id_goods ?? info?.id_d ?? info?.product_id;
+      console.log("unique code verified:", code, "->", JSON.stringify({ id_goods: productId, inv: info?.inv, amount: info?.amount, type_curr: info?.type_curr }).slice(0, 300));
+      if (productId) {
+        const invoiceId = await env.STATE.get(`prod:${productId}`);
+        if (!invoiceId) { console.log("notify: unknown product", productId); return text("OK", 200); }
+        if (info.inv && /^\d+$/.test(String(info.inv))) {
+          const rec = (await env.STATE.get(`inv:${invoiceId}`, "json")) ?? {};
+          if (!rec.dg_invoice_id) {
+            rec.dg_invoice_id = String(info.inv);
+            await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+          }
+        }
+        return await settleAndRespond(env, invoiceId);
+      }
+    } catch (e) {
+      console.log("unique code check failed", String(e));
+      return text("Error", 500); // Digiseller retries
+    }
+  }
+
+  // Channel 1: notify URL parameters -> recognise the product directly.
   let productId = null;
   for (const name of ["id_d", "product_id", "product", "goods_id"]) {
     const v = params.get(name);
     if (v && /^\d+$/.test(v)) { productId = Number(v); break; }
   }
   if (!productId) {
-    // fall back: any parameter value that maps to a known product
     for (const [, v] of params.entries()) {
       if (/^\d+$/.test(v) && (await env.STATE.get(`prod:${v}`))) { productId = Number(v); break; }
     }
@@ -355,9 +456,23 @@ async function handleNotify(env, request) {
   if (!productId) { console.log("notify: no recognisable product"); return text("OK", 200); }
   const invoiceId = await env.STATE.get(`prod:${productId}`);
   if (!invoiceId) { console.log("notify: unknown product", productId); return text("OK", 200); }
+  // Remember the Digiseller order number: settle() verifies the sale through
+  // GET /api/purchase/info/{id_i} with it.
+  const idI = params.get("id_i") ?? params.get("invoice_id") ?? params.get("inv");
+  if (idI && /^\d+$/.test(idI)) {
+    const rec = (await env.STATE.get(`inv:${invoiceId}`, "json")) ?? {};
+    if (!rec.dg_invoice_id) {
+      rec.dg_invoice_id = idI;
+      await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+    }
+  }
+  return await settleAndRespond(env, invoiceId);
+}
+
+async function settleAndRespond(env, invoiceId) {
   try {
     const r = await settle(env, invoiceId);
-    console.log("notify result", productId, "->", invoiceId, JSON.stringify(r));
+    console.log("notify result", invoiceId, JSON.stringify(r));
   } catch (e) {
     console.log("notify settle failed", invoiceId, String(e));
     return text("Error", 500); // Digiseller will retry the notification
@@ -388,15 +503,23 @@ export default {
   },
 
   // Safety net: re-checks payments whose notification never arrived.
+  // Digiseller rate-limits its API to 4 requests/minute, so the sweep runs
+  // SEQUENTIALLY with a pause between orders and a per-run budget: whatever
+  // does not fit waits for the next cron (pending entries live 6 hours).
   async scheduled(_event, env, ctx) {
     if (missingConfig(env).length) return;
     const list = await env.STATE.list({ prefix: "pending:", limit: 50 });
+    const spacing = Number(env.CRON_SPACING_MS ?? 15000);
+    let n = 0;
     for (const k of list.keys) {
+      if (n >= 10) { console.log("cron: quota budget spent,", list.keys.length - n, "orders left for the next run"); break; }
+      if (n > 0 && spacing > 0) await new Promise((r) => setTimeout(r, spacing));
       const invoiceId = k.name.slice("pending:".length);
-      ctx.waitUntil((async () => {
+      await (async () => {
         const rec = await env.STATE.get(`inv:${invoiceId}`, "json");
         if (rec?.product_id) await settle(env, invoiceId);
-      })().catch((e) => console.log("cron settle failed", k.name, String(e))));
+      })().catch((e) => console.log("cron settle failed", k.name, String(e)));
+      n++;
     }
   },
 };

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 
-const env = { DIGISELLER_SELLER_ID: "8531", DIGISELLER_API_KEY: "dk", DIGISELLER_CATEGORY_ID: "1234",
+const env = { CRON_SPACING_MS: "0", DIGISELLER_SELLER_ID: "8531", DIGISELLER_API_KEY: "dk", DIGISELLER_CATEGORY_ID: "1234",
   SELLAUTH_API_KEY: "sa", SELLAUTH_SHOP_ID: "42", SELLAUTH_SHOP_URL: "https://shop.mysellauth.com/" };
 
 const kv = new Map();
@@ -21,7 +21,7 @@ assert.equal((await worker.fetch(new Request("https://w.example/"), badCat)).sta
 const ph = { ...env, DIGISELLER_API_KEY: "your-digiseller-api-key" };
 assert.equal((await worker.fetch(new Request("https://w.example/"), ph)).status, 503);
 rr = await worker.fetch(new Request("https://w.example/"), env);
-assert.equal(rr.status, 200); assert.match(await rr.text(), /build 2026-11-28\.1/);
+assert.equal(rr.status, 200); assert.match(await rr.text(), /build 2026-11-28.6/);
 console.log("ok  setup self-check (missing names listed, placeholders and non-numeric category rejected)");
 
 // 2. mocks
@@ -34,6 +34,8 @@ const invoices = {
   14: { id: 14, price: "2.00",  currency: "RUB", status: "completed" },
   15: { id: 15, price: "10.00", currency: "RUB", email: "b@x.io", status: "pending" },
   70020: { id: 70020, price: "500.00", currency: "RUB", email: "b@x.io", status: "pending" },
+  70021: { id: 70021, price: "5.00", currency: "USD", email: "b@x.io", status: "pending" },
+  70022: { id: 70022, price: "5.00", currency: "USD", email: "b@x.io", status: "pending" },
 };
 const products = {};           // productId -> {}
 let productSeq = 0;
@@ -65,12 +67,33 @@ globalThis.fetch = async (url, opt = {}) => {
     assert.equal(b.categories[0].category_id, 1234);
     const id = 9000 + ++productSeq;
     products[id] = { price: b.price.price, currency: b.price.currency, name: b.name[0].value };
-    return j({ retval: 0, id });
+    return j({ retval: 0, errors: null, content: { product_id: Number(id) } }); // real response shape
   }
   if (u.pathname === "/api/product/content/add/text") {
     const b = JSON.parse(opt.body);
     assert.equal(Number(b.product_id), 9000 + productSeq);
+    assert.ok(Array.isArray(b.content) && b.content[0].value, "content text present");
+    return j({ retval: -1, errors: [{ code: "product-6", message: [] }] }); // universal: slot exists
+  }
+  if (u.pathname === "/api/products/" + (9000 + productSeq) + "/data") return j({ retval: 0, content_id: 4242 });
+  if (u.pathname === "/api/product/content/update/text") {
+    const b = JSON.parse(opt.body);
+    assert.equal(b.content_id, 4242);
+    assert.ok(b.value, "content text present");
     return j({ retval: 0 });
+  }
+  if (u.pathname.startsWith("/api/purchase/info/")) {
+    assert.equal(u.searchParams.get("token"), "tok-" + tokenSeq);
+    const inv = u.pathname.split("/").pop();
+    const row = sales.find((r) => String(r.invoice_id) === inv);
+    if (!row) return j({ retval: 5, retdesc: "not found" });
+    return j({ retval: 0, content: { item_id: row.product_id, invoice_state: 3, amount: row.amount_in, currency_type: row.amount_currency } });
+  }
+  if (u.pathname.startsWith("/api/purchases/unique-code/")) {
+    assert.equal(u.searchParams.get("token"), "tok-" + tokenSeq);
+    const row = sales.find((r) => "UNIQ" + r.invoice_id === u.pathname.split("/").pop());
+    if (!row) return j({ retval: 3, desc: "not found" }, 200);
+    return j({ retval: 0, inv: row.invoice_id, id_goods: row.product_id, amount: row.amount_in, type_curr: row.amount_currency }); // exact field names per docs
   }
   if (u.pathname === "/api/seller-sells/v2") {
     const b = JSON.parse(opt.body);
@@ -136,16 +159,36 @@ console.log("ok  no sale yet -> waiting, cron re-checks");
 // 7. sale appears -> delivered exactly once via notify + replay safe
 sales.push({ product_id: 9003, amount_in: 10, amount_currency: "RUB", returned: 0, invoice_id: 555001 });
 const notify = (qs, method = "GET") => worker.fetch(new Request("https://w.example/digiseller/notify" + qs, { method }), env);
-r = await notify("?id_d=9003&unique_code=ABC&email=b%40x.io");
+r = await notify("?id_d=9003&email=b%40x.io");
 assert.equal(r.status, 200); assert.equal(nProc(15), 1);
 r = await notify("?id_d=9003"); // replay
 assert.equal(r.status, 200); assert.equal(nProc(15), 1);
 // POST notify also works: invoice 8's existing USD product 9002
 sales.push({ product_id: 9002, amount_in: 9.99, amount_currency: "USD", returned: 0, invoice_id: 555002 });
-const fd = new FormData(); fd.append("id_d", "9002"); fd.append("code", "XYZ");
+const fd = new FormData(); fd.append("id_d", "9002"); fd.append("uc", "XYZ");
 r = await worker.fetch(new Request("https://w.example/digiseller/notify", { method: "POST", body: fd }), env);
 assert.equal(r.status, 200); assert.equal(nProc(8), 1);
 console.log("ok  sale notification -> SellAuth marked paid exactly once (GET and POST)");
+
+// 7b. notify carrying id_i -> verified via GET /api/purchase/info/{id_i}
+// (converted currency accepted: USD product paid as RUB)
+const invId3 = "70022";
+await env.STATE.put("inv:" + invId3, JSON.stringify({ product_id: 9006, amount: "5.00", currency: "USD", delivered: false, created: Date.now() }), {});
+await env.STATE.put("prod:9006", invId3, {});
+await env.STATE.put("pending:" + invId3, "1", {});
+sales.push({ product_id: 9006, amount_in: 460, amount_currency: "RUB", returned: 0, invoice_id: 555009 });
+const fd3 = new FormData(); fd3.append("id_d", "9006"); fd3.append("id_i", "555009"); fd3.append("amount", "0,81"); fd3.append("curr", "WMT");
+r = await worker.fetch(new Request("https://w.example/digiseller/notify", { method: "POST", body: fd3 }), env);
+assert.equal(r.status, 200);
+assert.equal(nProc(invId3), 1, "purchase-info path delivered");
+assert.equal(await env.STATE.get("pending:" + invId3), null);
+
+// 7b. notify carrying id_i -> verified via purchase info (converted currency ok)
+sales.push({ product_id: 9002, amount_in: 460, amount_currency: "RUB", returned: 0, invoice_id: 555003 });
+const fd2 = new FormData(); fd2.append("id_d", "9002"); fd2.append("id_i", "555003"); fd2.append("amount", "0,81"); fd2.append("curr", "WMT");
+r = await worker.fetch(new Request("https://w.example/digiseller/notify", { method: "POST", body: fd2 }), env);
+assert.equal(r.status, 200);
+assert.equal(await env.STATE.get("pending:8"), null, "purchase-info path delivered");
 
 // 8. underpayment / refunds -> refused
 r = await start("invoice=15&ref=c2");  // already delivered -> back to checkout
@@ -167,6 +210,14 @@ assert.equal(nProc(invId), 0);
 sales.push({ product_id: 9004, amount_in: 500, amount_currency: "RUB", returned: 0, invoice_id: 555005 });
 waits = []; await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) }); await Promise.all(waits);
 assert.equal(nProc(invId), 1);
+// converted currency: USD-priced product paid in RUB -> accepted (Digiseller converts)
+const invId2 = "70021";
+await env.STATE.put(`inv:${invId2}`, JSON.stringify({ product_id: 9005, amount: "5.00", currency: "USD", delivered: false, created: Date.now() }), {});
+await env.STATE.put(`prod:9005`, invId2, {});
+await env.STATE.put(`pending:${invId2}`, "1", {});
+sales.push({ product_id: 9005, amount_in: 450, amount_currency: "RUB", returned: 0, invoice_id: 555006 });
+waits = []; await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) }); await Promise.all(waits);
+assert.equal(nProc(invId2), 1, "converted currency delivers");
 console.log("ok  underpay and refunds never deliver; proper sale does");
 
 // 9. notify with unknown product -> acknowledged, no crash
@@ -175,6 +226,16 @@ assert.equal(r.status, 200);
 r = await notify("?foo=bar");
 assert.equal(r.status, 200);
 console.log("ok  unknown notify params acknowledged");
+
+// uniquecode channel: Digiseller redirects the buyer with ?uniquecode=...
+// prod:9004 maps to invoice 70020 (already delivered) -> the unique-code path
+// must verify via Digiseller API, route to 70020 and NOT double-deliver.
+sales.push({ product_id: 9004, amount_in: 500, amount_currency: "RUB", returned: 0, invoice_id: 777001 });
+r = await notify("?uniquecode=UNIQ555005");
+assert.equal(r.status, 200); assert.equal(nProc("70020"), 1);
+r = await notify("?uniquecode=UNIQ777001");
+assert.equal(r.status, 200); assert.equal(nProc("70020"), 1);
+console.log("ok  uniquecode redirect verified through Digiseller API and routed to the order");
 
 // 10. cron delivers a missed notification end-to-end (fresh KV)
 kv.clear(); proc.length = 0; calls.length = 0; productSeq = 0; sales.length = 0;
