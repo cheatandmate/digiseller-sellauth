@@ -225,7 +225,7 @@ async function handleStart(env, request) {
     } catch (e) { console.log("reuse check failed", invoiceId, String(e)); }
     const rec = await env.STATE.get(`inv:${invoiceId}`, "json");
     if (rec?.delivered) return Response.redirect(rec.return_url || back, 302);
-    return checkoutPage(rec.product_id, rec.currency, rec.email, back);
+    return checkoutPage(env, rec.product_id, rec.currency, rec.email, back);
   }
 
   // Amount and currency come from SellAuth, never from the URL.
@@ -260,17 +260,18 @@ async function handleStart(env, request) {
   await env.STATE.put(`prod:${productId}`, String(invoiceId), { expirationTtl: 60 * 60 * 24 * 30 });
   await env.STATE.put(`pending:${invoiceId}`, "1", { expirationTtl: 60 * 60 * 6 });
   console.log("order payment created", invoiceId, "product", productId, amount, currency);
-  return checkoutPage(productId, currency, email, back);
+  return checkoutPage(env, productId, currency, email, back);
 }
 
 // Auto-submitting form: the buyer lands straight on Digiseller's checkout with
 // all its native payment methods.
-function checkoutPage(productId, currency, email, back) {
+function checkoutPage(env, productId, currency, email, back) {
   const esc = htmlEscape;
+  const payPage = env.DIGISELLER_PAY_PAGE || DEFAULT_PAY_PAGE;
   return text(`<!doctype html><html><head><meta charset="utf-8"><title>Redirecting…</title></head>
 <body style="font-family:sans-serif;text-align:center;padding-top:3em">
 <p>Перенаправление на страницу оплаты… / Redirecting to the payment page…</p>
-<form id="f" method="POST" action="${esc(DEFAULT_PAY_PAGE)}">
+<form id="f" method="POST" action="${esc(payPage)}">
 <input type="hidden" name="id_d" value="${esc(productId)}">
 <input type="hidden" name="typecurr" value="${esc(currency)}">
 <input type="hidden" name="email" value="${esc(email)}">

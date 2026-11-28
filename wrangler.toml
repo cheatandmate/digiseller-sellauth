@@ -14,3 +14,5 @@ crons = ["*/5 * * * *"]
 SELLAUTH_BASE_URL = "https://api.sellauth.com/v1"
 SELLAUTH_SHOP_URL = "https://YOURSHOP.mysellauth.com"   # buyers are sent back to <this>/checkout/<ref>
 DIGISELLER_MARKUP_PCT = "0"    # optional safety margin on the product price, e.g. "2" adds 2%
+DIGISELLER_API_URL = "https://api.digiseller.ru"          # Digiseller public API (host from their swagger spec)
+DIGISELLER_PAY_PAGE = "https://oplata.info/asp2/pay.asp"  # Digiseller checkout page (from their payment docs)
