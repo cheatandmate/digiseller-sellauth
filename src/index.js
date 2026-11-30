@@ -7,9 +7,10 @@
  *
  * Flow
  *   1. SellAuth "Redirect to URL" sends the buyer to
- *        GET /start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
- *      The amount/currency in that URL are buyer-editable and are NOT trusted:
- *      the Worker reads the invoice from the SellAuth API by id.
+ *        GET /start?invoice={id}&ref={unique_id}
+ *      (amount/currency/email params may be present in the URL but are IGNORED:
+ *      they are buyer-editable -- the Worker reads the invoice from the
+ *      SellAuth API by id instead).
  *   2. The Worker (with a Digiseller API token: POST /api/apilogin,
  *      sign = SHA256(api_key + timestamp)) creates a one-off Digiseller product
  *      ("Оплата заказа <invoice>") priced exactly at the invoice amount in the
@@ -43,7 +44,7 @@ const INVOICE = {
 // ---------------------------------------------------------------------
 
 // Shown on GET / so you can confirm which code is actually deployed.
-const BUILD = "2026-11-28.6";
+const BUILD = "2026-11-30.2";
 
 const DEFAULT_DIGISELLER_API = "https://api.digiseller.com"; // "main address" per docs; api.digiseller.ru also works
 const DEFAULT_PAY_PAGE = "https://oplata.info/asp2/pay.asp";
@@ -268,6 +269,14 @@ async function handleStart(env, request) {
     return checkoutPage(env, rec.product_id, rec.currency, rec.email, back);
   }
 
+  // Reservation: another in-flight /start for the same invoice may be creating
+  // the product right now (double-click race). Never create a second till.
+  if (existing && !existing.product_id && Date.now() - (existing.creating ?? 0) < 60 * 1000) {
+    console.log("start: creation in flight for", invoiceId, "- asking the client to retry");
+    return retryPage(back);
+  }
+  await env.STATE.put(`inv:${invoiceId}`, JSON.stringify({ creating: Date.now() }), { expirationTtl: 60 * 60 * 24 });
+
   // Amount and currency come from SellAuth, never from the URL.
   const invoice = await getInvoice(env, invoiceId);
   const amountRaw = INVOICE.amount(invoice);
@@ -285,22 +294,38 @@ async function handleStart(env, request) {
   const amount = money(Number(amountRaw) * (1 + Number(env.DIGISELLER_MARKUP_PCT || 0) / 100));
   const email = String(INVOICE.email(invoice) ?? q.get("email") ?? "");
 
-  const token = await digisellerToken(env);
-  const productId = await createOrderProduct(env, token, invoiceId, amount, currency, email);
+  try {
+    const token = await digisellerToken(env);
+    const productId = await createOrderProduct(env, token, invoiceId, amount, currency, email);
 
-  const rec = {
-    product_id: productId,
-    amount, currency,
-    email,
-    return_url: back,
-    delivered: false,
-    created: Date.now(),
-  };
-  await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
-  await env.STATE.put(`prod:${productId}`, String(invoiceId), { expirationTtl: 60 * 60 * 24 * 30 });
-  await env.STATE.put(`pending:${invoiceId}`, "1", { expirationTtl: 60 * 60 * 6 });
-  console.log("order payment created", invoiceId, "product", productId, amount, currency);
-  return checkoutPage(env, productId, currency, email, back);
+    const rec = {
+      product_id: productId,
+      amount, currency,
+      email,
+      return_url: back,
+      delivered: false,
+      created: Date.now(),
+    };
+    await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+    await env.STATE.put(`prod:${productId}`, String(invoiceId), { expirationTtl: 60 * 60 * 24 * 30 });
+    await env.STATE.put(`pending:${invoiceId}`, "1", { expirationTtl: 60 * 60 * 6 });
+    console.log("order payment created", invoiceId, "product", productId, amount, currency);
+    return checkoutPage(env, productId, currency, email, back);
+  } catch (e) {
+    // Creation failed: release the reservation so the buyer can retry at once.
+    const cur = await env.STATE.get(`inv:${invoiceId}`, "json");
+    if (cur?.creating && !cur.product_id) await env.STATE.delete(`inv:${invoiceId}`);
+    throw e;
+  }
+}
+
+// Retry page for a double-click race: another request is creating the till.
+function retryPage(back) {
+  return text(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="4"><title>Обработка…</title></head>
+<body style="font-family:sans-serif;text-align:center;padding-top:3em">
+<p>Заказ обрабатывается, обновление страницы… / Order is being processed, refreshing…</p>
+<p><a href="${htmlEscape(back)}">← back</a></p>
+</body></html>`, 200, "text/html; charset=utf-8");
 }
 
 // Auto-submitting form: the buyer lands straight on Digiseller's checkout with
@@ -392,6 +417,20 @@ async function settle(env, invoiceId) {
   rec.sale_invoice_id = sale.invoice_id;
   await env.STATE.delete(`pending:${invoiceId}`);
   await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+  // Take the till product off sale (best effort: the API cannot delete
+  // products, only disable them; failure is logged and harmless -- the goods
+  // are already delivered and SellAuth would reject a re-process).
+  try {
+    await digiseller(env, "POST", "/api/product/edit/V2/status", token, {
+      new_status: "disabled",
+      products: [Number(rec.product_id)],
+    });
+    rec.disabled = true;
+    await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), { expirationTtl: 60 * 60 * 24 * 30 });
+    console.log("product disabled after delivery:", rec.product_id);
+  } catch (e) {
+    console.log("WARN: could not disable product", rec.product_id, String(e));
+  }
   return { ok: true, reason: "delivered" };
 }
 

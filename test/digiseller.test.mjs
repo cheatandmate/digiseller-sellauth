@@ -21,11 +21,11 @@ assert.equal((await worker.fetch(new Request("https://w.example/"), badCat)).sta
 const ph = { ...env, DIGISELLER_API_KEY: "your-digiseller-api-key" };
 assert.equal((await worker.fetch(new Request("https://w.example/"), ph)).status, 503);
 rr = await worker.fetch(new Request("https://w.example/"), env);
-assert.equal(rr.status, 200); assert.match(await rr.text(), /build 2026-11-28.6/);
+assert.equal(rr.status, 200); assert.match(await rr.text(), /build 2026-11-30\.2/);
 console.log("ok  setup self-check (missing names listed, placeholders and non-numeric category rejected)");
 
 // 2. mocks
-const calls = []; const proc = [];
+const calls = []; const proc = []; const disabled = [];
 const invoices = {
   7:  { id: 7,  price: "500.00", currency: "RUB", email: "b@x.io", status: "pending" },
   8:  { id: 8,  price: "9.99",   currency: "USD", email: "b@x.io", status: "pending" },
@@ -36,6 +36,7 @@ const invoices = {
   70020: { id: 70020, price: "500.00", currency: "RUB", email: "b@x.io", status: "pending" },
   70021: { id: 70021, price: "5.00", currency: "USD", email: "b@x.io", status: "pending" },
   70022: { id: 70022, price: "5.00", currency: "USD", email: "b@x.io", status: "pending" },
+  70030: { id: 70030, price: "1.00", currency: "USD", email: "b@x.io", status: "pending" },
 };
 const products = {};           // productId -> {}
 let productSeq = 0;
@@ -94,6 +95,12 @@ globalThis.fetch = async (url, opt = {}) => {
     const row = sales.find((r) => "UNIQ" + r.invoice_id === u.pathname.split("/").pop());
     if (!row) return j({ retval: 3, desc: "not found" }, 200);
     return j({ retval: 0, inv: row.invoice_id, id_goods: row.product_id, amount: row.amount_in, type_curr: row.amount_currency }); // exact field names per docs
+  }
+  if (u.pathname === "/api/product/edit/V2/status") {
+    const b = JSON.parse(opt.body);
+    assert.equal(b.new_status, "disabled");
+    disabled.push(...b.products);
+    return j({ retval: 0, content: { id: "task-uuid" } });
   }
   if (u.pathname === "/api/seller-sells/v2") {
     const b = JSON.parse(opt.body);
@@ -246,3 +253,18 @@ sales.push({ product_id: 9001, amount_in: 500, amount_currency: "RUB", returned:
 waits = []; await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) }); await Promise.all(waits);
 assert.equal(nProc(7), 1);
 console.log("ok  cron delivers when notification was missed");
+assert.ok(disabled.includes(9001), "product disabled after delivery");
+
+// 14. double-click race: a "creating" reservation blocks a second product
+kv.clear(); proc.length = 0; calls.length = 0; productSeq = 0; sales.length = 0;
+for (const k of Object.keys(products)) delete products[k];
+await env.STATE.put("inv:70030", JSON.stringify({ creating: Date.now() }), {});
+r = await start("invoice=70030&ref=race");
+assert.equal(r.status, 200); assert.match(await r.text(), /Order is being processed/);
+assert.equal(nStarts(), 0, "no second product while creation is in flight");
+// stale reservation (>60s) -> proceeds normally
+await env.STATE.put("inv:70030", JSON.stringify({ creating: Date.now() - 61000 }), {});
+r = await start("invoice=70030&ref=race");
+assert.equal(r.status, 200); assert.match(await r.text(), /value="9001"/);
+assert.equal(nStarts(), 1);
+console.log("ok  double-click race blocked (retry page), stale reservation recreated");
