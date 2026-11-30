@@ -68,7 +68,7 @@ placeholder set does not matter — the Worker looks the sale up itself.
 
 SellAuth → Payment Methods → **Redirect to URL**:
 ```
-https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+https://<worker>.workers.dev/start?invoice={id}&ref={unique_id}
 ```
 
 #### Step 4. Test checklist
